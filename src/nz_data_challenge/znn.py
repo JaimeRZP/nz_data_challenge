@@ -2,22 +2,24 @@
 
 Per configuration (task set x simulation x scenario):
 
-- Training (as in the fzboost_naive entry): ZNN's F and G networks (G for a Student-t with ``NU`` = 5
-  degrees of freedom) on the first DDF field, with the reference
-  redshift ``redshift`` filled with ``redshift_manyband`` where it is missing; F starts from the pop-cosmos
-  pre-training. The ZNN copula (a single rho) is then fitted on the same training set.
+- Training (as in the fzboost_naive entry): ZNN's F and G networks on the first DDF field, with the reference
+  redshift ``redshift`` filled with ``redshift_manyband`` where it is missing. F and G read the i-band magnitude as
+  a 4th input channel; F predicts the redshift and G each object's Student-t variance and degrees of freedom.
+  F starts from the pop-cosmos pre-training with the brightness channel (``popcosmos_brightness``), whose magnitude
+  scaling the fine-tuning reuses. The ZNN copula (a single rho) is then fitted on the same training set.
+  (With a znn from before the brightness model, G is trained for a Student-t with ``NU`` = 5 degrees of freedom.)
 - Bin assignment: the tomographic bin of F's redshift prediction, with the challenge's bin edges (a prediction beyond
   the last edge goes into the last bin).
-- Copula: the activation copula (a single rho on F's latent space) plus, with ``CLUSTERING`` (the default), a spatial
-  term: a Gaussian in angular separation times a Gaussian in log(1 + z_F), fitted on the training set's pair
-  correlations.
+- Copula: a single rho on the latent space of F_A, F_B, G_A and G_B (the inputs of their last layers, concatenated:
+  ``znn.latent``).
 - n(z): ``N_DRAWS`` joint draws of the WFD redshifts from the copula, each histogrammed per tomographic bin. The
-  n(z) estimate is the mean of these histograms; the n(z) samples (task set 3) are the histograms themselves.
+  n(z) estimate is the mean of these histograms; the n(z) samples (task set 3) are the first ``N_SAMPLES`` of them
+  (the number of realizations the challenge asks for).
 
 Task set 3 uses the task set 2 data, so it reuses the task set 2 model. Training is skipped for a configuration
-whose model is already in ``models_dir``; if that model's G was trained for another nu than ``NU``, G is retrained
-around its F (the old model is kept as ``*_nu<nu>.pkl``); the copula is refitted if it is missing, older than the
-model, or fitted with other settings (a single rho; a spatial term if ``CLUSTERING``).
+whose model is already in ``models_dir``; for a znn from before the brightness model, if that model's G was trained
+for another nu than ``NU``, G is retrained around its F (the old model is kept as ``*_nu<nu>.pkl``); the copula is
+refitted if it is missing, older than the model, or fitted with other settings (a single rho, no spatial term).
 """
 
 from __future__ import annotations
@@ -42,21 +44,25 @@ from .utils import SCENARIOS, SIMS, TOMO_BIN_EDGES
 
 SUBMISSION_NAME: str = "znn"
 SUBMISSION_URL: str = (
-    "https://github.com/JaimeRZP/znn/releases/download/v26.12/nz_estimates_znn_clustering.gz"
+    "https://github.com/JaimeRZP/znn/releases/download/v26.12.2/nz_estimates_znn.tgz"
 )
 MODEL_URL: str = (
-    "https://github.com/JaimeRZP/znn/releases/download/v26.12/nz_models_znn_clustering.gz"
+    "https://github.com/JaimeRZP/znn/releases/download/v26.12.2/nz_models_znn.tgz"
 )
 
-N_DRAWS = 100  # copula draws: the n(z) realizations per tomographic bin the challenge asks for
+N_DRAWS = 500  # copula draws: the n(z) estimate is their mean (100 left it noisy enough to move the S8 bias by sigmas)
+N_SAMPLES = 100  # the n(z) realizations per tomographic bin the challenge asks for: the first N_SAMPLES draws
 NZ_EDGES = np.linspace(0.0, 3.0, 301)  # the histogram grid of the n(z)
 COPULA_SEED = 0
 PRETRAINING = "popcosmos"
 EPOCHS = 100
 NU = 5.0  # degrees of freedom of the Student-t p(z) G is trained for (ZNN's default is 5)
-# spatial term of the copula (a Gaussian in angular separation and log(1 + z_F), fitted on the training set's pair
-# correlations; needs the ra, dec of the training and WFD catalogues). False: the activation copula alone.
-CLUSTERING = True
+# The brightness model (a znn with with_brightness): F and G read the i-band magnitude as a 4th channel and G learns
+# each object's variance and degrees of freedom, so NU is not used; F starts from the pop-cosmos pre-training with the
+# brightness channel, whose magnitude scaling the fine-tuning reuses.
+BRIGHTNESS = IMPORTS_OK and hasattr(znn, "with_brightness")
+if BRIGHTNESS:
+    PRETRAINING = "popcosmos_brightness"
 
 REF_BAND = "i"
 # band -> (catalogue column, RAIL filter curve), by wavelength
@@ -94,13 +100,8 @@ def _model_file(key: str, models_dir: str | Path) -> Path:
     return Path(models_dir) / f"nz_challenge_{_model_key(key)}_znn_model.pkl"
 
 
-def copula_tag() -> str:
-    """Suffix of the copula files (and outputs) of the CLUSTERING setting: "" without the spatial term."""
-    return "_clustering" if CLUSTERING else ""
-
-
 def _copula_file(key: str, models_dir: str | Path) -> Path:
-    return Path(models_dir) / f"nz_challenge_{_model_key(key)}_znn_copula{copula_tag()}.pkl"
+    return Path(models_dir) / f"nz_challenge_{_model_key(key)}_znn_copula.pkl"
 
 
 def _validator_object_ids(key: str, n: int) -> np.ndarray:
@@ -132,17 +133,25 @@ def train(df, z: np.ndarray, model_file: str | Path, copula_file: str | Path) ->
     """Train F and G on a catalogue with reference redshifts z, fit the copula on the same set, and save both."""
     Path(model_file).parent.mkdir(parents=True, exist_ok=True)
     bands = _bands()
-    model, _ = znn.train_model(
-        znn.build_model, df, bands, REF_BAND, znn.DEFAULT_FEATURE_CONFIG, Y=z, nu=NU, EPOCHS=EPOCHS, pretraining=PRETRAINING
-    )
-    znn.save_model_file(str(model_file), model, bands, REF_BAND, znn.DEFAULT_FEATURE_CONFIG)
+    if BRIGHTNESS:
+        config = znn.with_brightness(df, bands, REF_BAND, znn.DEFAULT_FEATURE_CONFIG,
+                                     scaling=znn.pretrained_brightness(PRETRAINING))
+        model, _ = znn.train_model(
+            znn.build_model, df, bands, REF_BAND, config, Y=z, EPOCHS=EPOCHS, pretraining=PRETRAINING
+        )
+    else:
+        config = znn.DEFAULT_FEATURE_CONFIG
+        model, _ = znn.train_model(
+            znn.build_model, df, bands, REF_BAND, config, Y=z, nu=NU, EPOCHS=EPOCHS, pretraining=PRETRAINING
+        )
+    znn.save_model_file(str(model_file), model, bands, REF_BAND, config)
     fit_copula(df, z, model_file, copula_file)
 
 
 def fit_copula(df, z: np.ndarray, model_file: str | Path, copula_file: str | Path) -> dict:
     """Fit the copula of the saved model on its training set, and save it."""
     model, features = znn.load_model_file(str(model_file))
-    copula = znn.fit_copula(model, df, **features, Y=z, clustering=CLUSTERING)
+    copula = znn.fit_copula(model, df, **features, Y=z)
     with open(copula_file, "wb") as f:
         pickle.dump(copula, f)
     return copula
@@ -150,13 +159,11 @@ def fit_copula(df, z: np.ndarray, model_file: str | Path, copula_file: str | Pat
 
 def copula_matches_settings(copula: dict) -> bool:
     """
-    Is the copula the submission's: a single rho, without the experimental extensions (rho(z), mean correction), and
-    with a (single) spatial term if and only if CLUSTERING?
+    Is the copula the submission's: a single rho, without the experimental extensions (rho(z), mean correction, the
+    spatial term of earlier versions)?
     """
-    spatial = copula.get("clustering")
-    single = spatial is None or np.ndim(spatial["rho"]) == 0
-    return (np.ndim(copula["rho"]) == 0 and copula.get("shift_mean") is None and single
-            and (spatial is not None) == bool(CLUSTERING))
+    return (np.ndim(copula["rho"]) == 0 and copula.get("shift_mean") is None
+            and copula.get("clustering") is None)
 
 
 def retrain_scale(df, z: np.ndarray, model_file: str | Path, copula_file: str | Path) -> None:
@@ -192,7 +199,7 @@ def ensure_trained(training_set, model_file: str | Path, copula_file: str | Path
     if not Path(model_file).exists():
         train(*training_set(), model_file, copula_file)
         return
-    if _model_nu(model_file) != NU:
+    if not BRIGHTNESS and _model_nu(model_file) != NU:
         retrain_scale(*training_set(), model_file, copula_file)
         return
     if Path(copula_file).exists() and Path(copula_file).stat().st_mtime >= Path(model_file).stat().st_mtime:
@@ -254,7 +261,7 @@ def run_estimation(
     )
     nz_estimate_ensemble(tomo, hist).write_to(str(output_nz_estimate_file))
     if output_nz_samples_file is not None:
-        nz_samples_ensemble(hist).write_to(str(output_nz_samples_file))
+        nz_samples_ensemble(hist[:N_SAMPLES]).write_to(str(output_nz_samples_file))
 
 
 def estimate(model, features: dict, copula: dict, df, edges: np.ndarray, n_draws: int = N_DRAWS, seed=COPULA_SEED):
